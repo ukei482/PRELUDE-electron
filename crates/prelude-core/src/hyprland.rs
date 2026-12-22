@@ -31,6 +31,10 @@ use tokio::sync::{mpsc, oneshot};
 const WEB_WAIT: Duration = Duration::from_secs(30);
 /// 窓が閉じてから、次の窓を待つ時間(スプラッシュの後に本体の窓を出し直すアプリのため)
 const GONE_WAIT: Duration = Duration::from_secs(2);
+/// 起動して間もないペインの窓が閉じたときに、次の窓を待つ時間(Discord などは、更新の小窓を閉じてから本体の窓を出す)
+const SPLASH_GONE_WAIT: Duration = Duration::from_secs(20);
+/// 起動からこの時間までに閉じた窓は、スプラッシュ(小窓)とみなす
+const SPLASH_SPAN: Duration = Duration::from_secs(30);
 /// PRELUDE を通さずに開いた窓を引き取るまで待つ時間(Web のペインの印が題名に出るのを待つ)
 const ADOPT_WAIT: Duration = Duration::from_millis(1500);
 /// 起動したペインの窓を待つ時間。過ぎたら、窓が出ていなくても同じタブの次のペインを起動する
@@ -317,10 +321,12 @@ pub fn tab_nums(scene: &Scene) -> HashMap<u64, u32> {
     m
 }
 
-/// まだ窓の無いペインのうち、この窓のもの。pending は (ペイン, 題名の印, 窓の class)。
+/// まだ窓の無いペインのうち、この窓のもの。pending は (ペイン, 題名の印, 窓の class の候補)。
+/// class の候補は、ブックマークの `cls` のほか、起動のコマンドのデスクトップ項目の `StartupWMClass` など(`launch::keys_of`)。
+/// ブックマークの `cls` が実際の窓と違っても(Web アプリの `chrome-…` など)見分けられる。
 /// Web のペインは題名の印、ほかは窓のプロセスの `PRELUDE_PANE`。どれでもなければ class の同じペイン
 /// (1 つしか動かないアプリ(Claude・Chrome のアプリなど)は、起動したプロセスでなく前から動いているプロセスが窓を開くので、環境変数では見分けられない)
-pub fn match_pane<'a>(pending: impl Iterator<Item = (u64, &'a str, &'a str)>, c: &Client, has_env: &dyn Fn(u32, &str) -> bool) -> Option<u64> {
+pub fn match_pane<'a>(pending: impl Iterator<Item = (u64, &'a str, &'a [String])>, c: &Client, has_env: &dyn Fn(u32, &str) -> bool) -> Option<u64> {
     let mut by_env = None;
     let mut by_cls = None;
     for (pane, marker, cls) in pending {
@@ -330,11 +336,16 @@ pub fn match_pane<'a>(pending: impl Iterator<Item = (u64, &'a str, &'a str)>, c:
             }
         } else if by_env.is_none() && c.pid > 0 && has_env(c.pid, &format!("{}={pane}", crate::launch::PANE_ENV)) {
             by_env = Some(pane);
-        } else if by_cls.is_none() && !cls.is_empty() && cls.eq_ignore_ascii_case(&c.class) {
+        } else if by_cls.is_none() && !c.class.is_empty() && cls.iter().any(|k| !k.is_empty() && k.eq_ignore_ascii_case(&c.class)) {
             by_cls = Some(pane);
         }
     }
     by_env.or(by_cls)
+}
+
+/// Web のペインの印のページ(`prelude-pane.html`)を開いている窓の題名か(印が出る前も含む)
+pub fn is_pane_page(title: &str) -> bool {
+    title.starts_with("PRELUDE-PANE") || title.contains("prelude-pane.html")
 }
 
 /// 窓のアドレス(0x 無しの 16 進) ⇔ コアの窓の数(con)
@@ -472,8 +483,8 @@ async fn start_in(dir: PathBuf, tag: &str, notes: mpsc::UnboundedSender<Note>, o
 
 struct Pane {
     marker: String,
-    /// 窓の class(分かれば)
-    cls: String,
+    /// 窓の class の候補(分かれば。`match_pane` を見る)
+    cls: Vec<String>,
     /// 結び付けた窓(0x 無し)
     addr: Option<String>,
     /// 起動したコマンド(引き取った窓は空)
@@ -486,7 +497,7 @@ struct Pane {
 
 impl Pane {
     fn bound(marker: &str, cls: &str, addr: &str) -> Pane {
-        Pane { marker: marker.to_string(), cls: cls.to_string(), addr: Some(addr.to_string()), cmd: String::new(), since: Instant::now(), rule: false }
+        Pane { marker: marker.to_string(), cls: vec![cls.to_string()], addr: Some(addr.to_string()), cmd: String::new(), since: Instant::now(), rule: false }
     }
 }
 
@@ -685,7 +696,8 @@ impl Hypr {
             self.later(Msg::Unplace(w.pane), PLACE_WAIT);
         }
         self.later(Msg::Pump, LAUNCH_WAIT);
-        self.panes.insert(w.pane, Pane { marker: w.marker, cls: w.cls, addr: None, cmd: w.cmd.trim().to_string(), since: Instant::now(), rule });
+        let cls = if w.marker.is_empty() { crate::launch::keys_of(&w.cmd, &w.cls) } else { vec![w.cls.clone()] };
+        self.panes.insert(w.pane, Pane { marker: w.marker, cls, addr: None, cmd: w.cmd.trim().to_string(), since: Instant::now(), rule });
     }
 
     /// ペインに窓を結び付けたことにする(コアに知らせ、タブの番号を覚える)
@@ -712,27 +724,40 @@ impl Hypr {
             return;
         }
         let Some(c) = self.clients().await.into_iter().find(|c| c.addr == addr) else { return };
+        // Web のペインの窓が、印を出す前(印のページの読み込み中)なら、まだ引き取らない。
+        // 既に動いているブラウザが開いた窓は今の作業領域に出るので、ここで引き取ると別のタブのペインになってしまう
+        if is_pane_page(&c.title) && self.panes.values().any(|p| p.addr.is_none() && !p.marker.is_empty() && p.since.elapsed() < WEB_WAIT) {
+            self.later(Msg::Adopt(c.addr.clone()), ADOPT_WAIT);
+            return;
+        }
         if let Some(n) = adopt_num(&c, &self.suffix, &self.ignore) {
             self.send_adopt(&c, n);
         }
     }
 
-    /// 起動のときに開いていた窓: 前のペインの窓(`PRELUDE_PANE`・Web の印)なら結び付け、残りは引き取る
-    fn take_startup(&mut self, scene: &Scene) {
-        let Some(mut start) = self.startup.take() else { return };
+    /// 起動のときに開いていた窓: 前のペインの窓(`PRELUDE_PANE`・Web の印)なら結び付け、残りは引き取る。
+    /// 結び付けた窓がタブの作業領域に無ければ、移すもの(窓, 作業領域)を返す
+    fn take_startup(&mut self, scene: &Scene) -> Vec<(String, u32)> {
+        let mut moves = vec![];
+        let Some(mut start) = self.startup.take() else { return moves };
         let nums = tab_nums(scene);
         for w in &scene.panes {
             if self.panes.contains_key(&w.pane) || w.window.is_some() {
                 continue;
             }
-            let one = [(w.pane, w.marker.as_str(), w.cls.as_str())];
+            let keys = vec![w.cls.clone()];
+            let one = [(w.pane, w.marker.as_str(), keys.as_slice())];
             if let Some(i) = start.iter().position(|c| !c.floating && match_pane(one.iter().copied(), c, &procs::has_env).is_some()) {
                 let c = start.remove(i);
-                self.bind(w.pane, &w.marker, &c, nums.get(&w.pane).copied());
+                let num = nums.get(&w.pane).copied();
+                if let Some(n) = num.filter(|n| ws_num(&c.ws, &self.suffix) != Some(*n)) {
+                    moves.push((c.addr.clone(), n));
+                }
+                self.bind(w.pane, &w.marker, &c, num);
             }
         }
         if !self.adopt {
-            return;
+            return moves;
         }
         let held: HashSet<i64> = scene.panes.iter().filter_map(|w| w.window).collect();
         for c in &start {
@@ -743,6 +768,7 @@ impl Hypr {
                 self.send_adopt(c, n);
             }
         }
+        moves
     }
 
     /// コアの状態に合わせる: 閉じたペインの窓を閉じる・新しいペインを起動する・番号の変わったタブの窓を移す・PRELUDE で選んだタブへ移る
@@ -759,7 +785,9 @@ impl Hypr {
             self.placed.remove(&id);
         }
         // 最初に合わせるとき: 開いていた窓のうち、前のペインの窓は起動し直さずに結び付ける
-        self.take_startup(&scene);
+        for (addr, n) in self.take_startup(&scene) {
+            self.dispatch(Dispatch::Move { addr, ws: ws_target(n, &self.suffix) }).await;
+        }
         let nums = tab_nums(&scene);
         for w in &scene.panes {
             if self.panes.contains_key(&w.pane) || self.queue.iter().any(|q| q.pane == w.pane) {
@@ -818,9 +846,9 @@ impl Hypr {
         if c.floating {
             return;
         }
-        let pending: Vec<(u64, String, String)> =
+        let pending: Vec<(u64, String, Vec<String>)> =
             self.panes.iter().filter(|(_, p)| p.addr.is_none()).map(|(id, p)| (*id, p.marker.clone(), p.cls.clone())).collect();
-        let Some(pane) = match_pane(pending.iter().map(|(id, m, k)| (*id, m.as_str(), k.as_str())), &c, &procs::has_env) else {
+        let Some(pane) = match_pane(pending.iter().map(|(id, m, k)| (*id, m.as_str(), k.as_slice())), &c, &procs::has_env) else {
             // どのペインの窓でもない: PRELUDE を通さずに開いた窓。Web のペインの印が出るかもしれないので、少し待ってから引き取る
             if self.adopt {
                 self.later(Msg::Adopt(c.addr.clone()), ADOPT_WAIT);
@@ -869,7 +897,9 @@ impl Hypr {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.addr = None;
                     }
-                    self.later(Msg::Gone(pane), GONE_WAIT);
+                    // 起動して間もない窓(スプラッシュ)なら、本体の窓が出るまで長めに待つ。出れば class で同じペインに結び付く
+                    let young = self.panes.get(&pane).is_some_and(|p| !p.cmd.is_empty() && p.since.elapsed() < SPLASH_SPAN);
+                    self.later(Msg::Gone(pane), if young { SPLASH_GONE_WAIT } else { GONE_WAIT });
                 }
             }
             Event::Workspace { name } => {
@@ -1014,6 +1044,9 @@ mod tests {
 
     #[test]
     fn 窓をペインに結び付ける() {
+        fn k(v: &[&str]) -> &'static [String] {
+            Box::leak(v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_boxed_slice())
+        }
         let c = Client {
             addr: "a".into(),
             pid: 10,
@@ -1024,16 +1057,31 @@ mod tests {
         };
         let env = |pid: u32, e: &str| pid == 10 && e == "PRELUDE_PANE=3";
         // 題名の印が先
-        assert_eq!(match_pane([(3, "", ""), (5, "prelude:5", "")].into_iter(), &c, &env), Some(5));
+        assert_eq!(match_pane([(3, "", k(&[])), (5, "prelude:5", k(&[]))].into_iter(), &c, &env), Some(5));
         // 印が無ければプロセスの環境変数
-        assert_eq!(match_pane([(4, "", ""), (3, "", "")].into_iter(), &c, &env), Some(3));
-        assert_eq!(match_pane([(4, "", ""), (6, "prelude:6", "")].into_iter(), &c, &env), None);
+        assert_eq!(match_pane([(4, "", k(&[])), (3, "", k(&[]))].into_iter(), &c, &env), Some(3));
+        assert_eq!(match_pane([(4, "", k(&[])), (6, "prelude:6", k(&[]))].into_iter(), &c, &env), None);
         // 環境変数で見分けられない(前から動いているプロセスが開いた)窓は、class の同じペイン。環境変数が先
         let app = Client { class: "com.anthropic.Claude".into(), pid: 99, ..c.clone() };
-        assert_eq!(match_pane([(4, "", "foot"), (7, "", "com.anthropic.claude")].into_iter(), &app, &env), Some(7));
-        assert_eq!(match_pane([(4, "", "foot")].into_iter(), &app, &env), None);
+        assert_eq!(match_pane([(4, "", k(&["foot"])), (7, "", k(&["com.anthropic.claude"]))].into_iter(), &app, &env), Some(7));
+        assert_eq!(match_pane([(4, "", k(&["foot"]))].into_iter(), &app, &env), None);
         let both = Client { class: "foot".into(), ..c.clone() };
-        assert_eq!(match_pane([(4, "", "foot"), (3, "", "")].into_iter(), &both, &env), Some(3));
+        assert_eq!(match_pane([(4, "", k(&["foot"])), (3, "", k(&[]))].into_iter(), &both, &env), Some(3));
+        // ブックマークの cls が違っても、候補(デスクトップ項目の StartupWMClass)に合えば結び付く(Omarchy の Web アプリ)
+        let web_app = Client { class: "chrome-discord.com__channels_@me-Default".into(), pid: 99, ..c.clone() };
+        assert_eq!(
+            match_pane([(8, "", k(&["discord", "chrome-discord.com__channels_@me-default"]))].into_iter(), &web_app, &env),
+            Some(8)
+        );
+        assert_eq!(match_pane([(8, "", k(&["discord"]))].into_iter(), &web_app, &env), None);
+    }
+
+    #[test]
+    fn 印のページの窓() {
+        assert!(is_pane_page("PRELUDE-PANE"));
+        assert!(is_pane_page("PRELUDE-PANE::46"));
+        assert!(is_pane_page("_/home/u/.cache/prelude/prelude-pane.html"));
+        assert!(!is_pane_page("Example Domain"));
     }
 
     #[test]
@@ -1194,6 +1242,8 @@ mod tests {
         assert_eq!(got[0], Note::Claimed { pane: 5 });
         assert!(matches!(got[1], Note::Title { pane: 5, .. }));
         assert_eq!(got[2], Note::Adopt { num: 3, con: 0xf00d, app: "foot".into(), title: "端末".into(), focused: true });
+        // 結び付けた窓が別の作業領域(1)にあれば、タブの作業領域(2)へ移す
+        assert_eq!(next(&mut cmds).await, "movetoworkspacesilent 2,address:0xbeef");
         // 引き取った窓のペインは起動しない。閉じたらその窓を閉じる
         let foot = Want {
             pane: 7,
